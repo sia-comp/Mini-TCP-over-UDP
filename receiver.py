@@ -1,22 +1,37 @@
 from __future__ import annotations
-import hashlib, json, os, secrets, socket, time
+import hashlib
+import json
+import secrets
+import socket
+import time
 from pathlib import Path
-from typing import Optional
-
-from protocol import Packet, MSS, SYN, ACK, FIN, DATA, encode_packet, decode_packet
 from channel import Channel
+from protocol import ACK, DATA, FIN, MSS, SYN, Packet, decode_packet, encode_packet
+from typing import Optional
+from dataclasses import dataclass
 
 HOST, PORT = '0.0.0.0', 9000
 MAX_CONTROL_RETRIES = 5
 TIME_WAIT_SECONDS = 1.0
+
+@dataclass
+class Session:
+    peer: tuple
+    filename: str
+    expected_size: int
+    expected_hash: str
+    mode: str
+    expected_seq: int
+    base_seq: int
+    bytes_written: int = 0
 
 class MiniTCPReceiver:
     def __init__(self, host: str = HOST, port: int = PORT, output_dir: str = '.'):
         self.host, self.port = host, port
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.sock: Optional[socket.socket] = None
-        self.reply_channel: Optional[Channel] = None
+        self.sock: socket.socket | None = None
+        self.reply_channel: Channel | None = None
         self.peer = None
         self.mode = 'gbn'
         self.expected = 0
@@ -25,13 +40,15 @@ class MiniTCPReceiver:
         self.expected_size = 0
         self.expected_hash = ''
         self.return_delay_ms = 0.0
-        self.last_synack: Optional[bytes] = None
-        self.last_ack: Optional[bytes] = None
+        self.last_synack: bytes | None = None
+        self.last_ack: bytes | None = None
         self.sr_buffer: dict[int, bytes] = {}
         self.flow_capacity = 4096
         self.flow_queued = 0
         self.read_delay_ms = 10.0
         self.last_drain = time.monotonic()
+        self.session: Optional[Session] = None
+        self.file_handle = None
 
     def _send(self, packet: Packet, *, delayed=True):
         assert self.sock is not None and self.peer is not None
@@ -41,9 +58,20 @@ class MiniTCPReceiver:
         else:
             self.sock.sendto(raw, self.peer)
 
-    def _send_ack(self, ack_num: int, window: Optional[int] = None):
-        advertised = max(0, self.flow_capacity - self.flow_queued) if window is None else window
-        p = Packet(seq_num=0, ack_num=ack_num, flags=ACK, window=advertised)
+    def _send_ack(self, ack_num_or_peer, ack_num: Optional[int] = None, window: Optional[int] = None):
+        if ack_num is None:
+            ack_num = ack_num_or_peer
+
+        if not isinstance(ack_num, int):
+            raise TypeError("ack_num must be an integer")
+
+        advertised = (max(0, self.flow_capacity - self.flow_queued) if window is None else window)
+        p = Packet(
+            seq_num=0,
+            ack_num=ack_num,
+            flags=ACK,
+            window=advertised
+        )
         self.last_ack = encode_packet(p)
         self._send(p)
 
@@ -52,7 +80,6 @@ class MiniTCPReceiver:
         if not name or name in ('.', '..'):
             name = 'received.bin'
         path = self.output_dir / ('recv_' + name)
-        # Avoid clobbering an earlier successful transfer.
         if path.exists():
             stem, suffix, i = path.stem, path.suffix, 1
             while (self.output_dir / f'{stem}_{i}{suffix}').exists(): i += 1
@@ -93,7 +120,7 @@ class MiniTCPReceiver:
             try:
                 self.sock.settimeout(max(.01, deadline-time.monotonic()))
                 raw, source = self.sock.recvfrom(65535)
-            except socket.timeout:
+            except TimeoutError:
                 break
             if source != self.peer: continue
             try: p = decode_packet(raw)
@@ -160,6 +187,22 @@ class MiniTCPReceiver:
         else:
             self._send_ack(self.expected)
 
+    def _handle_data(self, packet: Packet, peer):
+        if self.session is None:
+            raise RuntimeError("No active session")
+
+        if not (packet.flags & DATA):
+            return
+
+        expected = self.session.expected_seq
+        if packet.seq_num == expected:
+            self.file_handle.write(packet.payload)
+            self.session.bytes_written += len(packet.payload)
+            self.session.expected_seq += 1
+        else:
+            pass
+        self._send_ack(peer, self.session.expected_seq)
+
     def _finalize(self):
         # Raw UDP keeps every valid chunk that arrived, in sequence order; gaps are not padded.
         ordered = b''.join(self.data_by_seq[k] for k in sorted(self.data_by_seq))
@@ -184,7 +227,7 @@ class MiniTCPReceiver:
             try:
                 self.sock.settimeout(max(.01, deadline-time.monotonic()))
                 raw, source = self.sock.recvfrom(65535)
-            except socket.timeout: break
+            except TimeoutError: break
             if source != self.peer: continue
             try: p = decode_packet(raw)
             except ValueError: continue
@@ -199,7 +242,7 @@ class MiniTCPReceiver:
             try:
                 self.sock.settimeout(max(.01, end-time.monotonic()))
                 raw, source = self.sock.recvfrom(65535)
-            except socket.timeout: break
+            except TimeoutError: break
             if source != self.peer: continue
             try: p = decode_packet(raw)
             except ValueError: continue
